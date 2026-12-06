@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **`send_file` sends videos as videos.** `.mp4`, `.mov`, `.m4v` and `.webm` files are probed with ffprobe and sent with duration, dimensions, `supports_streaming` and a JPEG thumbnail grabbed by ffmpeg, so they arrive playable with a frame preview instead of as a generic document. Without ffmpeg/ffprobe the call is unchanged.
+
 ## 0.2.1 (2026-10-05)
 
 ### Security

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import shutil
+import subprocess
+import tempfile
 from datetime import datetime
 from typing import Any
 
@@ -32,6 +36,7 @@ from telethon.tl.types import (
     ChannelParticipantsSearch,
     Chat,
     ChatBannedRights,
+    DocumentAttributeVideo,
     Message,
     MessageMediaDocument,
     MessageMediaGeo,
@@ -214,6 +219,63 @@ def _package_info() -> dict[str, Any]:
         "source_dir": source_dir,
         "source_mtime": mtime,
     }
+
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm"}
+THUMB_MAX_SIDE = 320
+
+
+def _probe_video(file_path: str) -> tuple[float, int, int] | None:
+    ffprobe = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    try:
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height:format=duration",
+             "-of", "json", file_path],
+            capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
+        data = json.loads(out)
+        stream = data["streams"][0]
+        return float(data["format"]["duration"]), int(stream["width"]), int(stream["height"])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
+        return None
+
+
+def _extract_thumbnail(file_path: str, duration: float, out_path: str) -> bool:
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    seek = min(1.0, duration / 2) if duration < 10 else duration * 0.1
+    scale = (
+        f"scale='if(gt(iw,ih),min({THUMB_MAX_SIDE},iw),-2)':"
+        f"'if(gt(iw,ih),-2,min({THUMB_MAX_SIDE},ih))'"
+    )
+    try:
+        subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-ss", f"{seek:.2f}", "-i", file_path,
+             "-frames:v", "1", "-vf", scale, "-q:v", "4", out_path],
+            capture_output=True, timeout=60, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return os.path.exists(out_path) and os.path.getsize(out_path) > 0
+
+
+def _prepare_video_kwargs(file_path: str, thumb_dir: str) -> dict[str, Any]:
+    if os.path.splitext(file_path)[1].lower() not in VIDEO_EXTENSIONS:
+        return {}
+    probe = _probe_video(file_path)
+    if probe is None:
+        return {}
+    duration, width, height = probe
+    kwargs: dict[str, Any] = {
+        "supports_streaming": True,
+        "attributes": [DocumentAttributeVideo(
+            duration=int(round(duration)), w=width, h=height, supports_streaming=True,
+        )],
+    }
+    thumb_path = os.path.join(thumb_dir, "thumb.jpg")
+    if _extract_thumbnail(file_path, duration, thumb_path):
+        kwargs["thumb"] = thumb_path
+    return kwargs
 
 
 class TelegramMCPClient:
@@ -792,9 +854,11 @@ class TelegramMCPClient:
             send_reply_to = int(topic_id)
         elif reply_to is not None:
             send_reply_to = int(reply_to)
-        msg = await self._client.send_file(
-            chat_id, file_path, caption=caption, reply_to=send_reply_to,
-        )
+        with tempfile.TemporaryDirectory(prefix="telegram-mcp-thumb-") as thumb_dir:
+            extra = await asyncio.to_thread(_prepare_video_kwargs, file_path, thumb_dir)
+            msg = await self._client.send_file(
+                chat_id, file_path, caption=caption, reply_to=send_reply_to, **extra,
+            )
         return _msg_to_dict(msg)
 
     async def send_voice(self, chat_id: int | str, file_path: str) -> dict[str, Any]:
